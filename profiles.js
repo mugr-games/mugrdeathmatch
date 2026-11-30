@@ -6,8 +6,9 @@
 // a SHA-256 hash (so a copy of the database can't be used to sign in). Signing out ends that session;
 // "sign out everywhere" ends them all. Passwords are stored only as salted scrypt hashes.
 //
-// The owner account ("watermelon") can't be registered: the server creates it at start-up from the
-// OWNER_PASSWORD environment variable, with a million coins and the Owner cape.
+// The owner account ("watermelon") can't be registered: the server creates it at start-up, with a million
+// coins and the Owner cape, from OWNER_PASSWORD_HASH (made by `node tools/hash_password.mjs`, so the host never
+// holds the password itself) or, failing that, the older OWNER_PASSWORD.
 //
 // Storage: JSON files by default. Hosts whose disk is wiped on restart (Render's free plan) can use a free
 // Upstash Redis database instead: set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN.
@@ -182,6 +183,11 @@ function cachedStore(store, label, status) {
   return { get, getMany, keys, save, flush, pending: () => dirty.size, count: () => store.count(), name: store.name, kind: store.kind, check: store.check };
 }
 
+// "scrypt$<salt>$<hash>", as tools/hash_password.mjs prints it -> { salt, hash }, or null
+export function parsePasswordHash(text) {
+  const m = /^scrypt\$([a-f0-9]{32})\$([a-f0-9]{128})$/.exec(String(text || '').trim());
+  return m ? { salt: m[1], hash: m[2] } : null;
+}
 const scrypt = (password, salt) => new Promise((res, rej) => crypto.scrypt(password, salt, 64, (e, k) => (e ? rej(e) : res(k))));
 async function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -322,17 +328,23 @@ export function createProfiles(file) {
     touch(pr);
   }
 
-  // start-up: create or update the owner account from OWNER_PASSWORD
+  // start-up: create or update the owner account from OWNER_PASSWORD_HASH (or the older OWNER_PASSWORD)
   async function setupOwner() {
+    const given = process.env.OWNER_PASSWORD_HASH;
+    const fromHash = parsePasswordHash(given);
+    if (given && !fromHash) console.error('[accounts] OWNER_PASSWORD_HASH is not in the form tools/hash_password.mjs prints: ignored');
     const password = process.env.OWNER_PASSWORD;
-    if (!password) { console.log(`[accounts] OWNER_PASSWORD is not set: the "${OWNER_NAME}" account stays locked`); return; }
+    if (!fromHash && !password) { console.log(`[accounts] OWNER_PASSWORD_HASH is not set: the "${OWNER_NAME}" account stays locked`); return; }
+    if (fromHash && password) console.warn('[accounts] both OWNER_PASSWORD_HASH and OWNER_PASSWORD are set: using the hash. Delete OWNER_PASSWORD from the host.');
+    else if (password) console.warn('[accounts] the owner password is in OWNER_PASSWORD as plain text. Put its hash in OWNER_PASSWORD_HASH instead (node tools/hash_password.mjs) and delete OWNER_PASSWORD.');
+    const want = fromHash || (await hashPassword(password));
     let acc = await accounts.get(OWNER_NAME);
     if (!acc) {
-      acc = { name: OWNER_NAME, token: newToken(), created: Date.now(), ...(await hashPassword(password)) };
+      acc = { name: OWNER_NAME, token: newToken(), created: Date.now(), ...want };
       accounts.save(OWNER_NAME, acc);
       console.log(`[accounts] created the owner account "${OWNER_NAME}"`);
-    } else if (!(await checkPassword(acc, password))) {
-      Object.assign(acc, await hashPassword(password)); // OWNER_PASSWORD changed: the new one wins
+    } else if (fromHash ? acc.salt !== fromHash.salt || acc.hash !== fromHash.hash : !(await checkPassword(acc, password))) {
+      Object.assign(acc, want); // the owner password changed on the host: the new one wins
       endSessions(OWNER_NAME, acc); // and everyone signed in with the old one is signed out
       console.log(`[accounts] updated the owner account's password`);
     }
@@ -457,7 +469,7 @@ export function createProfiles(file) {
       const s = await sessions.get(h);
       const acc = s && (await accounts.get(s.a));
       if (!acc || !(acc.sessions || []).includes(h)) return { error: 'You were signed out. Sign in again.', signedOut: true };
-      if (s.a === OWNER_NAME) return { error: 'The owner\'s password is set on the server (OWNER_PASSWORD). Change it there.' };
+      if (s.a === OWNER_NAME) return { error: 'The owner\'s password is set on the server (OWNER_PASSWORD_HASH). Change it there.' };
       next = String(next || '');
       if (next.length < 6 || next.length > 100) return { error: 'Passwords need at least 6 characters.' };
       if (!(await checkPassword(acc, String(current || '')))) return { error: 'Your current password is wrong.' };

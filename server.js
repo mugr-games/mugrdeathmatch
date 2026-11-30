@@ -156,8 +156,21 @@ function sanitize(s = {}) {
     jump: num(s.jump, 0.5, 2.5, 1),
     items: s.items !== false && !PEACEFUL.has(mode) && mode !== 'freeplay',
     private: !!s.private,
-    password: String(s.password || '').slice(0, 24),
+    // a game's password is kept only as a salted hash (see roomPass), never as the text itself
+    password: s.password ? roomPass(String(s.password).slice(0, 24)) : null,
   };
+}
+
+// game passwords: { salt, hash } with hash = sha256(salt + password); checked in constant time
+function roomPass(text) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return { salt, hash: crypto.createHash('sha256').update(salt + text).digest() };
+}
+function passOk(R, given) {
+  const want = R.settings.password;
+  if (!want) return true;
+  const got = crypto.createHash('sha256').update(want.salt + String(given ?? '').slice(0, 24)).digest();
+  return crypto.timingSafeEqual(got, want.hash);
 }
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -1977,7 +1990,7 @@ wss.on('connection', (ws, req) => {
         R = /^\d+$/.test(key) ? rooms.get(+key) : [...rooms.values()].find((r) => r.code === key);
         if (!R) return fail(/^\d+$/.test(key) ? 'That game has ended.' : `No game with the code ${key}.`);
         if (R.settings.private && !/^[A-Z0-9]{4}$/.test(key)) return fail('That game is private. Ask for its code.');
-        if (R.settings.password && m.password !== R.settings.password) return fail('Wrong password.');
+        if (!passOk(R, m.password)) return fail('Wrong password.');
         if (R.heist || R.fp) return fail('Heists and free roam can’t be watched.');
       } else {
         R = pickWatchRoom();
@@ -2017,7 +2030,7 @@ wss.on('connection', (ws, req) => {
           } else R = /^\d+$/.test(key) ? rooms.get(+key) : [...rooms.values()].find((r) => r.code === key);
           if (!R) return fail(/^\d+$/.test(key) ? 'That game has ended.' : `No game with the code ${key}.`);
           if (R.settings.private && !/^[A-Z0-9]{4}$/.test(key)) return fail('That game is private. Ask for its code.');
-          if (R.settings.password && m.password !== R.settings.password) return fail('Wrong password.');
+          if (!passOk(R, m.password)) return fail('Wrong password.');
         }
         if (humanCount(R) >= R.settings.maxPlayers) return fail('That game is full.');
         if (!p) p = newPlayer(ws, m.name, m.color, m.model);
