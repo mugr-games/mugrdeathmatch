@@ -55,7 +55,9 @@ if (ownerPass) {
 if (accountsFile) {
   await sleep(2600);
   const text = fs.readFileSync(accountsFile, 'utf8');
-  check(!!ownerPass && !text.includes(ownerPass) && /"hash":"[a-f0-9]{128}"/.test(text), 'saved accounts hold only salted hashes');
+  const enc = /"pw":"aes1\./.test(text), plain = /"hash":"[a-f0-9]{128}"/.test(text);
+  check(!!ownerPass && !text.includes(ownerPass) && (enc || plain), `saved accounts hold only salted hashes (${enc && !plain ? 'all encrypted' : plain && !enc ? 'not encrypted: no PASSWORD_KEY' : 'some encrypted'})`);
+  if (process.env.EXPECT_ENCRYPTED) check(enc && !plain, 'with a PASSWORD_KEY every hash is encrypted');
 }
 for (const c of [host, wrong, none, right]) c.ws.close();
 console.log(fails.length ? `\n${fails.length} FAILED` : '\nall passed');

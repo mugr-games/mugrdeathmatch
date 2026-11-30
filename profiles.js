@@ -4,7 +4,9 @@
 // key in their browser. Registering ties a username and password to it, and from then on the key alone no
 // longer opens the profile: each sign-in gets its own session key instead, which the server stores only as
 // a SHA-256 hash (so a copy of the database can't be used to sign in). Signing out ends that session;
-// "sign out everywhere" ends them all. Passwords are stored only as salted scrypt hashes.
+// "sign out everywhere" ends them all. Passwords are stored only as salted scrypt hashes, and when the host
+// has a PASSWORD_KEY (made by `node tools/make_key.mjs`) those hashes are also encrypted with it (AES-256-GCM),
+// so a copy of the database alone gives nothing to guess passwords from. Losing the key locks every account.
 //
 // The owner account ("watermelon") can't be registered: the server creates it at start-up, with a million
 // coins and the Owner cape, from OWNER_PASSWORD_HASH (made by `node tools/hash_password.mjs`, so the host never
@@ -193,9 +195,48 @@ async function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
   return { salt, hash: (await scrypt(password, salt)).toString('hex') };
 }
-async function checkPassword(acc, password) {
-  const want = Buffer.from(acc.hash, 'hex');
-  const got = await scrypt(password, acc.salt);
+// PASSWORD_KEY: 64 hex letters (32 bytes) that encrypt every saved password hash; null when not set
+function passwordKey() {
+  const k = String(process.env.PASSWORD_KEY || '').trim();
+  return /^[a-f0-9]{64}$/i.test(k) ? Buffer.from(k, 'hex') : null;
+}
+// an account's password hash, encrypted: "aes1.<iv>.<tag>.<ciphertext>". The account's key (lower-case name) is
+// bound in, so an encrypted hash can't be copied onto another account.
+function sealHash(key, { salt, hash }, k) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', k, iv);
+  c.setAAD(Buffer.from('mugr.pw:' + key));
+  const ct = Buffer.concat([c.update(`${salt}$${hash}`, 'utf8'), c.final()]);
+  return `aes1.${iv.toString('hex')}.${c.getAuthTag().toString('hex')}.${ct.toString('hex')}`;
+}
+// { salt, hash } of an account's password, or null when it can't be read (encrypted with a key we don't have)
+function readHash(key, acc) {
+  if (!acc) return null;
+  if (!acc.pw) return acc.hash && acc.salt ? { salt: acc.salt, hash: acc.hash } : null;
+  const k = passwordKey();
+  const m = /^aes1\.([a-f0-9]{24})\.([a-f0-9]{32})\.([a-f0-9]+)$/.exec(acc.pw);
+  if (!k || !m) return null;
+  try {
+    const d = crypto.createDecipheriv('aes-256-gcm', k, Buffer.from(m[1], 'hex'));
+    d.setAAD(Buffer.from('mugr.pw:' + key));
+    d.setAuthTag(Buffer.from(m[2], 'hex'));
+    const [salt, hash] = Buffer.concat([d.update(Buffer.from(m[3], 'hex')), d.final()]).toString('utf8').split('$');
+    return { salt, hash };
+  } catch { return null; }
+}
+// put a password hash on an account: encrypted when there's a PASSWORD_KEY, as it is otherwise
+function setHash(key, acc, h) {
+  delete acc.salt; delete acc.hash; delete acc.pw;
+  const k = passwordKey();
+  if (k) acc.pw = sealHash(key, h, k);
+  else Object.assign(acc, { salt: h.salt, hash: h.hash });
+  return acc;
+}
+async function checkPassword(key, acc, password) {
+  const h = readHash(key, acc);
+  if (!h) return false;
+  const want = Buffer.from(h.hash, 'hex');
+  const got = await scrypt(password, h.salt);
   return got.length === want.length && crypto.timingSafeEqual(got, want);
 }
 
@@ -339,18 +380,37 @@ export function createProfiles(file) {
     else if (password) console.warn('[accounts] the owner password is in OWNER_PASSWORD as plain text. Put its hash in OWNER_PASSWORD_HASH instead (node tools/hash_password.mjs) and delete OWNER_PASSWORD.');
     const want = fromHash || (await hashPassword(password));
     let acc = await accounts.get(OWNER_NAME);
+    const cur = readHash(OWNER_NAME, acc);
     if (!acc) {
-      acc = { name: OWNER_NAME, token: newToken(), created: Date.now(), ...want };
+      acc = setHash(OWNER_NAME, { name: OWNER_NAME, token: newToken(), created: Date.now() }, want);
       accounts.save(OWNER_NAME, acc);
       console.log(`[accounts] created the owner account "${OWNER_NAME}"`);
-    } else if (fromHash ? acc.salt !== fromHash.salt || acc.hash !== fromHash.hash : !(await checkPassword(acc, password))) {
-      Object.assign(acc, want); // the owner password changed on the host: the new one wins
+    } else if (fromHash ? !cur || cur.salt !== fromHash.salt || cur.hash !== fromHash.hash : !(await checkPassword(OWNER_NAME, acc, password))) {
+      setHash(OWNER_NAME, acc, want); // the owner password changed on the host: the new one wins
       endSessions(OWNER_NAME, acc); // and everyone signed in with the old one is signed out
       console.log(`[accounts] updated the owner account's password`);
     }
     ownerPerks(await loadKey(acc.token));
   }
-  const ready = setupOwner().catch((e) => console.error('[accounts] owner setup failed', e.message));
+  // start-up: with a PASSWORD_KEY, encrypt every password hash still saved without it. Without one, say so,
+  // and say loudly if some accounts were encrypted (they can't sign in until the key is back).
+  async function sealAll() {
+    const k = passwordKey();
+    if (process.env.PASSWORD_KEY && !k) console.error('[accounts] PASSWORD_KEY must be 64 letters 0-9 and a-f (node tools/make_key.mjs): ignored');
+    const keys = (await accounts.keys()).filter((x) => !x.startsWith('_'));
+    const all = await accounts.getMany(keys);
+    let sealed = 0, locked = 0, unreadable = 0;
+    all.forEach((acc, i) => {
+      if (!acc) return;
+      if (acc.pw) { if (!readHash(keys[i], acc)) (k ? unreadable++ : locked++); return; }
+      if (k && acc.hash) { setHash(keys[i], acc, { salt: acc.salt, hash: acc.hash }); accounts.save(keys[i], acc); sealed++; }
+    });
+    if (sealed) console.log(`[accounts] encrypted the password hashes of ${sealed} account(s) with PASSWORD_KEY`);
+    if (!k) console.warn('[accounts] PASSWORD_KEY is not set: password hashes are saved unencrypted. Make one with node tools/make_key.mjs.');
+    if (locked) console.error(`[accounts] ${locked} account(s) have passwords encrypted with a PASSWORD_KEY this server doesn't have: they can't sign in until it's set again`);
+    if (unreadable) console.error(`[accounts] ${unreadable} account(s) have passwords encrypted with a different PASSWORD_KEY: they can't sign in`);
+  }
+  const ready = setupOwner().then(sealAll).catch((e) => console.error('[accounts] start-up failed', e.message));
 
   return {
     load,
@@ -382,7 +442,7 @@ export function createProfiles(file) {
       const token = pr && !pr.name ? guestToken : newToken(); // a save code already tied to an account can't be reused
       if (!pr || pr.name) pr = await loadKey(token);
       if (!pr) return { error: 'The server is full.' };
-      const acc = { name, token, created: Date.now(), ...(await hashPassword(password)) };
+      const acc = setHash(key, { name, token, created: Date.now() }, await hashPassword(password));
       pr.name = name;
       touch(pr);
       rank(pr);
@@ -418,7 +478,7 @@ export function createProfiles(file) {
       const token = newToken();
       const pr = await loadKey(token);
       if (!pr) return { error: 'The server is full.' };
-      accounts.save(key, { name, token, created: Date.now(), ...(await hashPassword(password)) });
+      accounts.save(key, setHash(key, { name, token, created: Date.now() }, await hashPassword(password)));
       pr.name = name;
       touch(pr);
       return this.setRole(name, role);
@@ -426,7 +486,7 @@ export function createProfiles(file) {
     async login(name, password, guestToken) {
       const key = String(name || '').trim().toLowerCase();
       const acc = NAME.test(key) ? await accounts.get(key) : null;
-      if (!acc || !(await checkPassword(acc, String(password || '')))) return { error: 'Wrong username or password.' };
+      if (!acc || !(await checkPassword(key, acc, String(password || '')))) return { error: 'Wrong username or password.' };
       const pr = await loadKey(acc.token);
       if (!pr) return { error: 'The server can\'t reach its database right now. Try again in a moment.' };
       // coins and items this browser earned as a guest join the account (once: the guest is emptied)
@@ -472,8 +532,8 @@ export function createProfiles(file) {
       if (s.a === OWNER_NAME) return { error: 'The owner\'s password is set on the server (OWNER_PASSWORD_HASH). Change it there.' };
       next = String(next || '');
       if (next.length < 6 || next.length > 100) return { error: 'Passwords need at least 6 characters.' };
-      if (!(await checkPassword(acc, String(current || '')))) return { error: 'Your current password is wrong.' };
-      Object.assign(acc, await hashPassword(next));
+      if (!(await checkPassword(s.a, acc, String(current || '')))) return { error: 'Your current password is wrong.' };
+      setHash(s.a, acc, await hashPassword(next));
       endSessions(s.a, acc);
       return { ok: true, key: s.a, token: startSession(s.a, acc) };
     },
